@@ -8,7 +8,7 @@ Read `docs/` and `justfile` first. Large legacy codebase: search for an existing
 const auto foo = 3; //< **MUST** use `auto`; `const` before `auto`.
 
 auto bar() -> int; //< **MUST** use trailing return types, also in aliases: std::function<auto( int ) -> bool>.
-auto baz() -> int&; // *NOPAD*  //< **MUST** append `// *NOPAD*` to reference/pointer returns and `<=>` (astyle bug).
+auto baz() -> int&; // *NOPAD*  //< **MUST** append `// *NOPAD*` to reference/pointer returns and `<=>` in astyle files (`src/*.cpp`, `src/*.h`; astyle bug). Never in clang-format files (subdirectories, `tests/`).
 auto qux() -> int { return 42; } //< **MUST** use single-line functions and lambdas whenever possible.
 
 auto qux = my_struct{ .a = 1, .b = 2 }; //< **MUST** use designated initializers.
@@ -41,10 +41,11 @@ auto print_button( const catacurses::window &w, const button_options &opts ) -> 
 } // namespace
 ```
 
-- Collections: **MUST** use `std::ranges`/`std::views`/`ranges::to`/`cata_algo.h` with function-local `using namespace std::views;` and `namespace ranges = std::ranges;`. No manual `it++` loops unless mutation requires it; keep a plain `for` when index access, early break, mutation, or nesting is clearer (no `iota` + `for_each` to avoid loops).
+- Collections: **MUST** use `std::ranges`/`std::views`/`ranges::to`/`src/utils/algo.h` (`cata::ranges::flat_map`, `for_each`, `min_by`/`max_by`, `fold_left`) with function-local `using namespace std::views;` and `namespace ranges = std::ranges;`. No manual `it++` loops unless mutation requires it; keep a plain `for` when index access, early break, mutation, or nesting is clearer (no `iota` + `for_each` to avoid loops).
 - Modern C++23. Keep unused parameter names as comments: `bool /*is_avatar*/`.
 - Avoid modifying headers with >10 usages (SHOULD NOT); add a new header with pure functions.
 - New files go in a subdirectory so clang-format covers them.
+- After you move code into a subdirectory, run `just fmt-return <paths>` and `just fmt-auto <paths>` on the moved files.
 - Check matcher semantics before using string prefixes: `OtMatchType.PREFIX` / `is_ot_match` take the base token without trailing `_` (`"robofachq"`); the matcher itself requires the `_`.
 - Bug fixes keep requested behavior and visible content; fix the cause instead of disabling the feature, unless the user asks to remove it.
 
@@ -57,24 +58,21 @@ auto print_button( const catacurses::window &w, const button_options &opts ) -> 
 ## Workflow
 
 1. Issue link: fetch it with `gh`, then `git gtr new <type>/<issue-id>/<slug>` (`feat`, `fix`, `refactor`, `chore`, `build`, `ci`).
-2. Format touched files before building or testing (`just fmt-cpp <files>`, `just fmt-json <files>`, `deno fmt`, `deno task dprint fmt`). If only a broad target fits (`cmake --build build --target format` / `style-json-parallel`), revert unrelated formatter changes.
-3. Build the game together with tests:
-   ```sh
-   cmake --preset linux-full
-   cmake --build --preset linux-full --target cataclysm-bn-tiles cata_test-tiles
-   ```
+2. Format touched files before building or testing (`just fmt <files>`). If only a broad target fits (`cmake --build build --target format`), revert unrelated formatter changes.
+3. Build the game: `just build [tiles|curses|all] [--tests] [--no-sound]`. Add `--tests` to build the tests instead. Use `just run [tiles|curses] [game args...]` and `just test` to rebuild and run.
 4. Add/update Catch2 tests in `tests/` and run checks:
    ```sh
-   ./out/build/linux-full/tests/cata_test-tiles "[optional-filter]"
+   just test tiles "[optional-filter]"  # rebuild the tests, then run them
    ./build-scripts/lint-json.sh
-   ./out/build/linux-full/cataclysm-bn-tiles --check-mods
-   deno task docs:gen  # when lua_annotations.lua or docs/en/mod/lua/reference/lua.md conflict
+   just run tiles --check-mods
+   just build tiles  # regenerates lua_annotations.lua and docs/en/mod/lua/reference/lua.md when the binary relinks
    ```
    UI regression tests follow the production refresh path; do not prepare layout or paging manually.
    BN item tests use owned `item::spawn()` values and `map_stack::only_item()`, not DDA item-pocket APIs. Co-op action JSON uses absolute map coordinates.
    Co-op movement tests verify the requested tile and hazard damage; player-controlled proxies must not use NPC-only hazard avoidance.
    Co-op body-temperature tests run the host turn path, not `update_bodytemp()` directly, so missing simulation calls are detected.
    Co-op wait-loop UI tests use portable `input_to_action()` and check dispatch, rendered scale, and unchanged turn/moves; registration getters are Android-only.
+   Each new test needs a short `///` comment that a developer new to that code can follow: what it checks, why, and how.
 5. Commit atomically with [Conventional Commits](./docs/en/contribute/changelog_guidelines.md); no body/footer unless critical.
 6. PR: [template](./.github/pull_request_template.md), no fluff, **SHOULD** use ASD-STE100 Simplified Technical English. `git push && gh pr create --web --fill`. Track `gh pr checks` until done; fix branch-owned failures, rerun or report transient ones with the failing job.
 
@@ -90,4 +88,4 @@ If a mistake is found during a task, update AGENTS.md or the skill and fix the c
 
 - Digital files keep at least 1 ml volume; zero-volume items are rejected, including scanned books.
 - When generated or pulled files stop being tracked, verify ignore rules (`git status --ignored` or run the generator) and that every CI and release consumer still gets them.
-- References: [Code Style](./docs/en/dev/explanation/code_style.md), [Building](./docs/en/dev/guides/building/cmake.md), [Formatting](./docs/en/dev/guides/formatting.md), [Dev Index](./docs/en/dev/), [LLM Review Guide](./.github/llm_review_guide.md). Use `_( "text" )` for L10n.
+- References: [Code Style](./docs/en/dev/code/code_style.md), [Building](./docs/en/dev/building/cmake.md), [Formatting](./docs/en/dev/workflow/formatting.md), [Dev Index](./docs/en/dev/), [LLM Review Guide](./.github/llm_review_guide.md). Use `_( "text" )` for L10n.

@@ -28,7 +28,7 @@
 #include "item.h"
 #include "item_handling_util.h"
 #include "itype.h"
-#include "line.h"
+#include "math/line.h"
 #include "magic/magic.h"
 #include "map/field_type.h"
 #include "map/map.h"
@@ -36,7 +36,7 @@
 #include "map/mapdata.h"
 #include "map/submap.h"
 #include "messages.h"
-#include "mission.h"
+#include "game/mission.h"
 #include "mod_manager.h"
 #include "monster.h"
 #include "mp_common.h"
@@ -51,7 +51,7 @@
 #include "overmap/omdata.h"
 #include "overmap/overmap_ui.h"
 #include "overmap/overmapbuffer.h"
-#include "path_info.h"
+#include "utils/path_info.h"
 #include "pickup.h"
 #include "pickup_token.h"
 #include "player_activity.h"
@@ -59,9 +59,9 @@
 #include "ranged.h"
 #include "recipe.h"
 #include "sounds.h"
-#include "string_formatter.h"
+#include "utils/string_formatter.h"
 #include "string_input_popup.h"
-#include "string_utils.h"
+#include "utils/string_utils.h"
 #include "trade_win.h"
 #include "translations.h"
 #include "trap.h"
@@ -155,6 +155,7 @@ struct state_t {
     int mission_current = -1;
     // The step of a walk to a clicked spot the host is taking for us.
     std::optional<auto_step> walking;
+    bool has_remote_veh = false;
 };
 
 state_t S;
@@ -423,7 +424,7 @@ void apply_state(message& m) {
         const weather_type_id id(w.get_string(0));
         if (id.is_valid()) { wm.weather_id = id; }
         wm.temperature = units::from_millidegree_celsius(w.get_int(1));
-        wm.windspeed = w.get_int(2);
+        wm.windspeed = units::from_kmh(w.get_int(2));
         wm.winddirection = w.get_int(3);
         // Keep the local weather generator from overriding it.
         wm.nextweather = calendar::turn + 1_days;
@@ -474,6 +475,26 @@ void apply_state(message& m) {
         try {
             apply_submaps(*jo.get_raw("sm"));
         } catch (const std::exception& e) { log(std::string("submap apply failed: ") + e.what()); }
+    }
+
+    // ---- remote-controlled vehicle / drone (after submaps are loaded)
+    if (jo.has_array("remote_veh")) {
+        JsonArray rv = jo.get_array("remote_veh");
+        const tripoint_bub_ms rbub =
+            abs_to_bub(tripoint_abs_ms(rv.get_int(0), rv.get_int(1), rv.get_int(2)));
+        vehicle* rveh = here.inbounds(rbub) ? veh_pointer_or_null(here.veh_at(rbub)) : nullptr;
+        g->setremoteveh(rveh);
+        if (rveh != nullptr) {
+            u.view_offset = rbub - u.bub_pos();
+            S.has_remote_veh = true;
+        } else if (S.has_remote_veh) {
+            u.view_offset = tripoint_rel_ms::zero();
+            S.has_remote_veh = false;
+        }
+    } else if (jo.has_member("remote_veh") && S.has_remote_veh) {
+        g->setremoteveh(nullptr);
+        u.view_offset = tripoint_rel_ms::zero();
+        S.has_remote_veh = false;
     }
 
     if (jo.has_array("omt")) {
@@ -2160,6 +2181,10 @@ void leave_session(bool ask) {
     net::clear_events();
     waiting_notice.reset();
     pending_aim.reset();
+    if (S.has_remote_veh) {
+        g->setremoteveh(nullptr);
+        get_avatar().view_offset = tripoint_rel_ms::zero();
+    }
     S = state_t();
     world_generator->set_active_world(nullptr);
     if (scratch_world_exists()) { world_generator->delete_world(scratch_world_name, true); }
@@ -2482,7 +2507,7 @@ bool client_intercept_action(action_id act, const std::optional<tripoint_bub_ms>
                 u.clear_destination();
                 return true;
             }
-            if (u.controlling_vehicle) {
+            if (u.controlling_vehicle || g->remoteveh() != nullptr) {
                 // At the wheel the keys steer (x) and accelerate/brake (y).
                 const point_rel_ms d = get_delta_from_movement_action(act, iso_rotate::no);
                 client::send_action("drive", string_format(",\"dx\":%d,\"dy\":%d", d.x(), d.y()));
@@ -2516,7 +2541,7 @@ bool client_intercept_action(action_id act, const std::optional<tripoint_bub_ms>
             return true;
         case ACTION_PAUSE:
             if (!g->check_safe_mode_allowed()) { return true; }
-            if (u.controlling_vehicle) {
+            if (u.controlling_vehicle || g->remoteveh() != nullptr) {
                 // At the wheel, waiting means keeping the vehicle going.
                 client::send_action("drive", ",\"dx\":0,\"dy\":0");
                 return true;

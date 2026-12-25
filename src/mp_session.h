@@ -264,6 +264,11 @@ class local_prompts_scope
 // Host: features that skip turns in bulk would skip remote players' turns too.
 bool suppress_time_skipping();
 
+/// Vehicle or drone currently remote-controlled by `who`, or nullptr if none.
+auto remote_veh_of( const Character &who ) -> vehicle *; // *NOPAD*
+/// Sets the vehicle or drone remote-controlled by `who`.
+auto set_remote_veh( Character &who, vehicle *veh ) -> void;
+
 // The game ended (quit, death).  Tears the session down and, on a client,
 // deletes the scratch world.  Called from main() after the turn loop.
 void on_game_end();

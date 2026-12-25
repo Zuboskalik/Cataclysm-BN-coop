@@ -10,7 +10,7 @@
 #include "input.h"
 #include "mp_session.h"
 #include "output.h"
-#include "sdl_wrappers.h"
+#include "sdl/sdl_wrappers.h"
 #include "ui_manager.h"
 
 query_popup::query_popup()

@@ -11,7 +11,7 @@
 #include "calendar.h"
 #include "catalua.h"
 #include "catalua_hooks.h"
-#include "catalua_icallback_actor.h"
+#include "catalua/catalua_icallback_actor.h"
 #include "character.h"
 #include "character_display.h"
 #include "character_functions.h"
@@ -35,7 +35,7 @@
 #include "item.h"
 #include "item_handling_util.h"
 #include "itype.h"
-#include "line.h"
+#include "math/line.h"
 #include "magic/magic.h"
 #include "map/field_type.h"
 #include "map/map.h"
@@ -44,7 +44,7 @@
 #include "map/submap.h"
 #include "martialarts.h"
 #include "messages.h"
-#include "mission.h"
+#include "game/mission.h"
 #include "monexamine.h"
 #include "monster.h"
 #include "mp_common.h"
@@ -63,13 +63,13 @@
 #include "popup.h"
 #include "ranged.h"
 #include "recipe.h"
-#include "recipe_dictionary.h"
+#include "craft/recipe_dictionary.h"
 #include "reload/reload_selection.h"
 #include "requirements.h"
 #include "skill.h"
-#include "string_formatter.h"
+#include "utils/string_formatter.h"
 #include "string_input_popup.h"
-#include "string_utils.h"
+#include "utils/string_utils.h"
 #include "translations.h"
 #include "trap.h"
 #include "type_id.h"
@@ -77,6 +77,7 @@
 #include "ui_manager.h"
 #include "uistate.h"
 #include "vehicle/vehicle.h"
+#include "vehicle/vpart_range.h"
 #include "vehicle/vehicle_grab.h"
 #include "vehicle/vpart_position.h"
 #include "weather/weather.h"
@@ -172,6 +173,9 @@ struct peer_t {
     // player's safe mode, it stops a walk to a clicked spot.
     std::optional<std::string> spotted;
     bool safe_mode = true;
+    // Vehicle or drone currently remote-controlled by this player (host-side).
+    vehicle* remote_veh = nullptr;
+    bool had_remote_veh = false;
 
     // What this client already has, by content hash.
     std::map<tripoint_abs_sm, size_t> sm_sent;
@@ -609,8 +613,8 @@ std::string build_state(peer_t& p, sync_level level, broadcast_cache& cache) {
         const weather_manager& w = get_weather();
         out += string_format(
             ",\"weather\":[%s,%d,%d,%d]", json_quote(w.weather_id.str()),
-            static_cast<int>(units::to_millidegree_celsius(w.temperature)), w.windspeed,
-            w.winddirection);
+            static_cast<int>(units::to_millidegree_celsius(w.temperature)),
+            static_cast<int>(std::lround(units::to_kmh(w.windspeed))), w.winddirection);
     }
     const tripoint_abs_ms center = u.abs_pos();
     out += string_format(",\"center\":[%d,%d,%d]", center.x(), center.y(), center.z());
@@ -746,6 +750,20 @@ std::string build_state(peer_t& p, sync_level level, broadcast_cache& cache) {
         }
         zs.insert(u.abs_pos().z());
 
+        vehicle* rveh = remote_veh_of(*proxy);
+        std::optional<tripoint_abs_ms> rpos;
+        if (rveh != nullptr) {
+            const auto rctrl_parts = rveh->get_avail_parts("REMOTE_CONTROLS");
+            rpos = !rctrl_parts.empty() ? bub_to_abs(rctrl_parts.begin()->pos())
+                                        : rveh->abs_ms_location();
+            zs.insert(rpos->z());
+            out += string_format(",\"remote_veh\":[%d,%d,%d]", rpos->x(), rpos->y(), rpos->z());
+            p.had_remote_veh = true;
+        } else if (p.had_remote_veh || p.full_sync) {
+            out += ",\"remote_veh\":null";
+            p.had_remote_veh = false;
+        }
+
         // Everything above the player matters for sunlight and for what can
         // be seen from rooftops; those levels are sent whole once and then
         // only rechecked by the rolling scan.
@@ -774,6 +792,7 @@ std::string build_state(peer_t& p, sync_level level, broadcast_cache& cache) {
         const int radius = level == sync_level::light ? 1 : near_scan_radius;
         add_submaps_around(candidates, proxy->abs_pos(), radius, zs);
         add_submaps_around(candidates, u.abs_pos(), radius, {u.abs_pos().z()});
+        if (rpos) { add_submaps_around(candidates, *rpos, radius, {rpos->z()}); }
         if (level == sync_level::full) {
             std::vector<tripoint_abs_sm> all;
             for (int z : p.synced_z) {
@@ -1245,6 +1264,13 @@ bool auto_move_stopped(npc& guy, const peer_t& p, const tripoint_bub_ms& dest) {
 }
 
 action_result do_vertical_move(npc& guy, int dz) {
+    if (vehicle* rveh = remote_veh_of(guy)) {
+        if (!rveh->remote_controlled(guy)) { return fail(_("Lost contact with the vehicle.")); }
+        const int before = guy.get_moves();
+        rveh->pldrive(guy, tripoint_rel_veh(0, 0, std::clamp(dz, -1, 1)));
+        if (guy.get_moves() == before) { guy.mod_moves(-100); }
+        return action_result{};
+    }
     map& here = get_map();
     const tripoint_bub_ms pos = guy.bub_pos();
     const bool up = dz > 0;
@@ -1998,6 +2024,13 @@ action_result do_disassemble(npc& guy, const JsonObject& jo) {
 
 // "Control vehicle" (^): take the wheel, or open the controls menu.
 action_result do_control_vehicle(npc& guy) {
+    if (vehicle* rveh = remote_veh_of(guy)) {
+        const auto rctrl_parts = rveh->get_avail_parts("REMOTE_CONTROLS");
+        const tripoint_bub_ms pos =
+            !rctrl_parts.empty() ? rctrl_parts.begin()->pos() : rveh->bub_ms_location();
+        rveh->use_controls(pos, &guy);
+        return action_result{};
+    }
     if (guy.is_mounted()) {
         guy.dismount();
         return action_result{};
@@ -2021,6 +2054,16 @@ action_result do_control_vehicle(npc& guy) {
 
 // Steering while at the wheel: x turns, y accelerates or brakes.
 action_result do_drive(npc& guy, const JsonObject& jo) {
+    if (vehicle* rveh = remote_veh_of(guy)) {
+        if (!rveh->remote_controlled(guy)) { return fail(_("Lost contact with the vehicle.")); }
+        const tripoint_rel_veh d(
+            std::clamp(jo.get_int("dx", 0), -1, 1), std::clamp(jo.get_int("dy", 0), -1, 1),
+            std::clamp(jo.get_int("dz", 0), -1, 1));
+        const int before = guy.get_moves();
+        rveh->pldrive(guy, d);
+        if (guy.get_moves() == before) { guy.mod_moves(-100); }
+        return action_result{};
+    }
     const optional_vpart_position vp = get_map().veh_at(guy.bub_pos());
     if (!vp || !guy.controlling_vehicle) {
         guy.controlling_vehicle = false;
@@ -2743,6 +2786,7 @@ void handle_closed(int peer, const std::string& reason) {
     log(string_format("peer %d (%s) closed: %s", peer, p->address, reason));
     if (p->joined) {
         add_msg(m_warning, _("Co-op: %s disconnected (%s)."), p->name, reason);
+        p->remote_veh = nullptr;
         park_proxy(*p);
         const std::string name = p->name;
         for (auto& [id, other] : peers) {
@@ -3309,6 +3353,45 @@ void host_tile_changed(const tripoint_abs_ms& p) {
 }
 
 bool remote_prompts_active() { return is_host() && host::prompt_peer >= 0; }
+
+auto remote_veh_of(const Character& who) -> vehicle* { // *NOPAD*
+    if (who.is_avatar()) { return g->remoteveh(); }
+    if (!is_host() || !is_proxy(who)) { return nullptr; }
+    host::peer_t* p = host::peer_of_proxy(who.getID());
+    if (p == nullptr || p->remote_veh == nullptr) { return nullptr; }
+    const npc* guy = who.as_npc();
+    if (guy == nullptr || guy->is_dead()
+        || (!guy->has_active_bionic(bionic_id("bio_remote"))
+            && !guy->has_active_item_with_action("REMOTEVEH"))) {
+        p->remote_veh = nullptr;
+        return nullptr;
+    }
+    const auto loaded = get_map().get_vehicles();
+    const bool exists = std::ranges::any_of(
+        loaded, [p](const wrapped_vehicle& wv) { return wv.v == p->remote_veh; });
+    if (!exists || p->remote_veh->fuel_left(itype_id("battery"), true) <= 0) {
+        p->remote_veh = nullptr;
+        return nullptr;
+    }
+    return p->remote_veh;
+}
+
+auto set_remote_veh(Character& who, vehicle* veh) -> void {
+    if (who.is_avatar()) {
+        g->setremoteveh(veh);
+        return;
+    }
+    if (!is_host() || !is_proxy(who)) { return; }
+    host::peer_t* p = host::peer_of_proxy(who.getID());
+    if (p == nullptr) { return; }
+    p->remote_veh = veh;
+    if (veh != nullptr) {
+        veh->is_following = false;
+        veh->is_patrolling = false;
+        veh->autopilot_on = false;
+        veh->is_autodriving = false;
+    }
+}
 
 void remote_message(const std::string& text) {
     if (host::peer_t* p = host::find_peer(host::prompt_peer)) {

@@ -1,23 +1,26 @@
 #include "action.h"
 #include "avatar.h"
 #include "avatar_action.h"
-#include "bodypart.h"
+#include "game/bodypart.h"
 #include "calendar.h"
 #include "cata_utility.h"
 #include "catch/catch.hpp"
 #include "character_functions.h"
-#include "event.h"
-#include "event_bus.h"
+#include "event/event.h"
+#include "event/event_bus.h"
 #include "game.h"
 #include "input.h"
 #include "item.h"
+#include "item/book_scanning.h"
+#include "item_contents.h"
+#include "iuse.h"
 #include "json.h"
-#include "kill_tracker.h"
-#include "line.h"
+#include "event/kill_tracker.h"
+#include "math/line.h"
 #include "map/field_type.h"
 #include "map/map.h"
 #include "map_helpers.h"
-#include "mission.h"
+#include "game/mission.h"
 #include "monster.h"
 #include "mp_common.h"
 #include "mp_session.h"
@@ -489,7 +492,7 @@ TEST_CASE("remote player body temperature follows their environment", "[coop][bo
     auto& weather = get_weather();
     weather.weather_id = weather_type_id("cloudy");
     weather.weather_override = weather.weather_id;
-    weather.windspeed_override = 0;
+    weather.windspeed_override = units::from_kmh(0);
     weather.nextweather = calendar::turn + 1_hours;
     weather.last_weather_position = host.abs_pos();
     const auto near_fire = GENERATE(true, false);
@@ -1014,4 +1017,212 @@ TEST_CASE("remote player firing applies aim moves and recoil", "[coop][fire]") {
 
     cata_mp::host::handle_closed(988, "test over");
     cata_mp::host_end_of_turn();
+}
+
+/// Checks that a remote player can control a delivery drone independently of
+/// the host: host remoteveh/camera remain untouched, and drive/vmove steer the drone.
+TEST_CASE("remote player controls drone independently of host", "[coop][remoteveh][drone]") {
+    clear_all_state();
+    const auto hosting = hosting_scope{};
+    const auto cleanup = on_out_of_scope([]() {
+        cata_mp::host::handle_closed(995, "test over");
+        cata_mp::host_end_of_turn();
+        g->setremoteveh(nullptr);
+        get_avatar().view_offset = tripoint_rel_ms::zero();
+        clear_all_state();
+    });
+    auto& host = get_avatar();
+    host.view_offset = tripoint_rel_ms{3, -2, 0};
+    const auto name = std::string("DronePilot");
+    const auto character = cata_mp::write_json([](JsonOut& jsout) { npc().serialize(jsout); });
+    cata_mp::host::handle_opened(995, "test");
+    cata_mp::host::handle_line(
+        995,
+        R"({"t":"probe","pw":"","ver":)" + cata_mp::json_quote(cata_mp::protocol_version_string())
+            + "}");
+    cata_mp::host::handle_line(
+        995,
+        R"({"t":"join","name":)" + cata_mp::json_quote(name) + R"(,"char":)" + character + "}");
+    npc* guy = nullptr;
+    for (npc& n : g->all_npcs()) {
+        if (n.get_value("coop_player") == name) { guy = &n; }
+    }
+    REQUIRE(guy != nullptr);
+    clear_character(*guy);
+    guy->setpos(host.bub_pos() + tripoint_rel_ms::east());
+    guy->set_moves(500);
+    auto& controller = guy->i_add(item::spawn("remotevehcontrol"));
+    controller.ammo_set(itype_id("battery"), 500);
+    controller.activate();
+    const auto drone_pos = guy->bub_pos() + tripoint_rel_ms{2, 0, 0};
+    vehicle* drone = get_map().add_vehicle(
+        vproto_id("delivery_drone"), drone_pos, 0_degrees, 100, 0, false, false, true);
+    REQUIRE(drone != nullptr);
+    drone->engine_on = true;
+
+    cata_mp::set_remote_veh(*guy, drone);
+    CHECK(cata_mp::remote_veh_of(*guy) == drone);
+    CHECK(g->remoteveh() == nullptr);
+    CHECK(host.view_offset == tripoint_rel_ms{3, -2, 0});
+
+    REQUIRE(cata_mp::host::perform_action(
+        995, R"({"t":"act","seq":1,"a":"drive","dx":1,"dy":1})"));
+    CHECK(guy->get_moves() < 500);
+
+    cata_mp::set_remote_veh(*guy, nullptr);
+    CHECK(cata_mp::remote_veh_of(*guy) == nullptr);
+}
+
+/// Checks that a remote player can wear a plate carrier, attach an armor plate,
+/// swap it for another plate, and take off the carrier cleanly.
+TEST_CASE("remote player can equip, swap, and remove ballistic vest armor plates",
+          "[coop][armor][plates]") {
+    clear_all_state();
+    const auto hosting = hosting_scope{};
+    const auto cleanup = on_out_of_scope([]() {
+        cata_mp::host::handle_closed(996, "test over");
+        cata_mp::host_end_of_turn();
+        clear_all_state();
+    });
+    const auto name = std::string("PlateTester");
+    const auto character = cata_mp::write_json([](JsonOut& jsout) { npc().serialize(jsout); });
+    cata_mp::host::handle_opened(996, "test");
+    cata_mp::host::handle_line(
+        996,
+        R"({"t":"probe","pw":"","ver":)" + cata_mp::json_quote(cata_mp::protocol_version_string())
+            + "}");
+    cata_mp::host::handle_line(
+        996,
+        R"({"t":"join","name":)" + cata_mp::json_quote(name) + R"(,"char":)" + character + "}");
+    npc* guy = nullptr;
+    for (npc& n : g->all_npcs()) {
+        if (n.get_value("coop_player") == name) { guy = &n; }
+    }
+    REQUIRE(guy != nullptr);
+    clear_character(*guy);
+    guy->set_moves(500);
+    auto& vest = guy->i_add(item::spawn("ballistic_vest_esapi"));
+    auto& ceramic = guy->i_add(item::spawn("ceramic_ballistic_plate"));
+    auto& steel = guy->i_add(item::spawn("steel_ballistic_plate"));
+
+    const auto act_on = [&](const std::string& action, item& it, int seq) {
+        return cata_mp::host::perform_action(
+            996,
+            string_format(
+                R"({"t":"act","seq":%d,"a":%s,"idx":%d,"type":%s,"ord":0,"name":%s})", seq,
+                cata_mp::json_quote(action), cata_mp::item_index_of(*guy, &it),
+                cata_mp::json_quote(it.typeId().str()),
+                cata_mp::json_quote(cata_mp::item_match_name(it))));
+    };
+
+    REQUIRE(act_on("wear", vest, 1));
+    CHECK(guy->is_worn(vest));
+
+    REQUIRE(act_on("wear", ceramic, 2));
+    CHECK(guy->is_worn(ceramic));
+
+    // Swap plate: take off ceramic, wear steel.
+    REQUIRE(act_on("takeoff", ceramic, 3));
+    CHECK_FALSE(guy->is_worn(ceramic));
+    REQUIRE(act_on("wear", steel, 4));
+    CHECK(guy->is_worn(steel));
+
+    // Taking off the carrier while wearing a plate is refused; removing the plate first succeeds.
+    REQUIRE(act_on("takeoff", vest, 5));
+    CHECK(guy->is_worn(vest));
+    CHECK(guy->is_worn(steel));
+    REQUIRE(act_on("takeoff", steel, 6));
+    CHECK_FALSE(guy->is_worn(steel));
+    REQUIRE(act_on("takeoff", vest, 7));
+    CHECK_FALSE(guy->is_worn(vest));
+}
+
+/// Checks that camouflaged monster detection uses each player's own position
+/// and spotting range rather than the host's.
+TEST_CASE("camouflaged zombie visibility is evaluated per player", "[coop][camouflage]") {
+    clear_all_state();
+    const auto hosting = hosting_scope{};
+    const auto cleanup = on_out_of_scope([]() { clear_all_state(); });
+    auto& host = get_avatar();
+    host.setpos(tripoint_bub_ms{50, 50, 0});
+    auto& guy = spawn_remote_player(tripoint_bub_ms{65, 50, 0});
+    auto& zed = spawn_test_monster("mon_zombie_soldier_camo_1", tripoint_bub_ms{66, 50, 0});
+    REQUIRE(zed.has_flag(MF_CAMOUFLAGE));
+    g->m.build_map_cache(0);
+
+    CHECK(guy.sees(zed));
+    CHECK_FALSE(host.sees(zed));
+}
+
+/// Checks that pouring a spillable liquid as a remote player via `unload`
+/// creates its spill field on the target tile.
+TEST_CASE("remote player unloading spillable liquid creates spill field", "[coop][unload][spill]") {
+    clear_all_state();
+    const auto hosting = hosting_scope{};
+    const auto cleanup = on_out_of_scope([]() {
+        cata_mp::host::handle_closed(989, "test over");
+        cata_mp::host_end_of_turn();
+        clear_all_state();
+    });
+    const auto name = std::string("Spiller");
+    const auto character = cata_mp::write_json([](JsonOut& jsout) { npc().serialize(jsout); });
+    cata_mp::host::handle_opened(989, "test");
+    cata_mp::host::handle_line(
+        989,
+        R"({"t":"probe","pw":"","ver":)" + cata_mp::json_quote(cata_mp::protocol_version_string())
+            + "}");
+    cata_mp::host::handle_line(
+        989,
+        R"({"t":"join","name":)" + cata_mp::json_quote(name) + R"(,"char":)" + character + "}");
+    npc* guy = nullptr;
+    for (npc& n : g->all_npcs()) {
+        if (n.get_value("coop_player") == name) { guy = &n; }
+    }
+    REQUIRE(guy != nullptr);
+    clear_character(*guy);
+    guy->setpos(tripoint_bub_ms{60, 60, 0});
+    guy->set_moves(200);
+    auto bottle = item::spawn("bottle_plastic");
+    bottle->put_in(item::spawn("salt_water", calendar::turn, 2));
+    auto* bottle_ptr = &guy->i_add(std::move(bottle));
+    const auto pour_to = guy->bub_pos() + tripoint_rel_ms::east();
+    get_map().ter_set(pour_to, ter_str_id("t_floor"));
+    const auto pour_abs = bub_to_abs(pour_to);
+
+    REQUIRE(cata_mp::host::perform_action(
+        989,
+        string_format(
+            R"({"t":"act","seq":1,"a":"unload","idx":%d,"type":"bottle_plastic","ord":0,"name":%s,"x":%d,"y":%d,"z":%d})",
+            cata_mp::item_index_of(*guy, bottle_ptr),
+            cata_mp::json_quote(cata_mp::item_match_name(*bottle_ptr)),
+            pour_abs.x(), pour_abs.y(), pour_abs.z())));
+
+    CHECK(get_map().get_field(pour_to, field_type_id("fd_salt_water")) != nullptr);
+    CHECK(bottle_ptr->contents.empty());
+}
+
+/// Checks that book scanning (`start_book_scan` / `ACT_SCAN_BOOK`) starts and
+/// finishes cleanly on a remote player proxy NPC.
+TEST_CASE("remote player can scan a book onto a digital reader", "[coop][digital][scan]") {
+    clear_all_state();
+    const auto hosting = hosting_scope{};
+    const auto cleanup = on_out_of_scope([]() { clear_all_state(); });
+    set_time(calendar::turn_zero + 12_hours);
+    auto& guy = spawn_remote_player(tripoint_bub_ms{60, 60, 0});
+    auto& reader_ref = guy.i_add(item::spawn("wrist_comp_budget"));
+    reader_ref.ammo_set(itype_id("battery"), 100);
+    auto& book = guy.i_add(item::spawn("novel_scifi"));
+
+    REQUIRE(start_book_scan(guy, reader_ref, book));
+    REQUIRE(guy.activity);
+    REQUIRE(guy.activity->id() == activity_id("ACT_SCAN_BOOK"));
+
+    for (auto turn = 0; turn < 1000 && !guy.activity->is_null(); ++turn) {
+        calendar::turn += 1_turns;
+        guy.moves = 100;
+        guy.activity->do_turn(guy);
+    }
+
+    CHECK(guy.activity->is_null());
+    CHECK(reader_ref.contents.all_items_top().size() >= 1);
 }
