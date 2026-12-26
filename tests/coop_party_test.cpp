@@ -1226,3 +1226,52 @@ TEST_CASE("remote player can scan a book onto a digital reader", "[coop][digital
     CHECK(guy.activity->is_null());
     CHECK(reader_ref.contents.all_items_top().size() >= 1);
 }
+
+/// Checks that a remote player with NYCTOPHOBIA cannot walk into darkness
+/// (receiving the nyctophobia warning instead of a silent block), and can
+/// still move into the same tile after switching to running mode.
+TEST_CASE("remote player with nyctophobia cannot walk into darkness but can run",
+          "[coop][nyctophobia]") {
+    clear_all_state();
+    const auto hosting = hosting_scope{};
+    const auto cleanup = on_out_of_scope([]() {
+        cata_mp::host::handle_closed(997, "test over");
+        cata_mp::host_end_of_turn();
+        clear_all_state();
+    });
+    set_time(calendar::turn_zero);
+    const auto name = std::string("AfraidOfDark");
+    const auto character = cata_mp::write_json([](JsonOut& jsout) { npc().serialize(jsout); });
+    cata_mp::host::handle_opened(997, "test");
+    cata_mp::host::handle_line(
+        997,
+        R"({"t":"probe","pw":"","ver":)" + cata_mp::json_quote(cata_mp::protocol_version_string())
+            + "}");
+    cata_mp::host::handle_line(
+        997,
+        R"({"t":"join","name":)" + cata_mp::json_quote(name) + R"(,"char":)" + character + "}");
+    npc* guy = nullptr;
+    for (npc& n : g->all_npcs()) {
+        if (n.get_value("coop_player") == name) { guy = &n; }
+    }
+    REQUIRE(guy != nullptr);
+    clear_character(*guy);
+    const auto start = tripoint_bub_ms{60, 60, 0};
+    const auto dest = start + tripoint_rel_ms::east();
+    guy->setpos(start);
+    guy->set_moves(200);
+    guy->toggle_trait(trait_id("NYCTOPHOBIA"));
+    guy->set_movement_mode(CMM_WALK);
+    get_map().ter_set(start, ter_str_id("t_floor"));
+    get_map().ter_set(dest, ter_str_id("t_floor"));
+    get_map().build_map_cache(0);
+
+    REQUIRE(cata_mp::host::perform_action(
+        997, R"({"t":"act","seq":1,"a":"move","dx":1,"dy":0})"));
+    CHECK(guy->bub_pos() == start);
+
+    guy->set_movement_mode(CMM_RUN);
+    REQUIRE(cata_mp::host::perform_action(
+        997, R"({"t":"act","seq":2,"a":"move","dx":1,"dy":0})"));
+    CHECK(guy->bub_pos() == dest);
+}

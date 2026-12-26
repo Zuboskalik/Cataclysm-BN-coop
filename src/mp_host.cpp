@@ -38,6 +38,7 @@
 #include "math/line.h"
 #include "magic/magic.h"
 #include "map/field_type.h"
+#include "map/lightmap.h"
 #include "map/map.h"
 #include "map/mapbuffer.h"
 #include "map/mapdata.h"
@@ -1224,6 +1225,15 @@ action_result do_move(npc& guy, int dx, int dy) {
     const tripoint_bub_ms from = guy.bub_pos();
     guy.move_to(dest, true);
     if (guy.get_moves() == moves_before && guy.bub_pos() != dest) {
+        if (guy.has_trait(trait_id("NYCTOPHOBIA"))
+            && guy.get_effect_int(efftype_id("depressants")) <= 3
+            && guy.get_movement_mode() != CMM_RUN
+            && here.ambient_light_at(dest) < LIGHT_AMBIENT_LIT - 3.0f) {
+            guy.add_msg_if_player(
+                m_bad,
+                _("It's so dark and scary in there!  You can't force yourself to walk into this tile.  Switch to running movement mode to move there."));
+            return fail(std::string());
+        }
         return fail(_("You can't move there."));
     }
     // Walking and running cost stamina, as they do for the player.
